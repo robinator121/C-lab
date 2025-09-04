@@ -1,7 +1,7 @@
 // server.c
 // mini DHCP-ish server + forwarder with fragmentation and DELIVERY_ACK
+// broadcast support + simulated packet loss
 // written in the voice of robi: pissed-off comments, terse, no sugar
-// if you don't like the comments, tough — you asked for personality.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,10 +12,18 @@
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <unistd.h>
+#include <stdint.h>
 
 #define PORT 5050
-#define MAX_CLIENTS 128  // bump so you can spawn more test clients and annoy the server
-#define MAX_ADDR 1000    // octets are 0..999 because we are chaotic
+#define MAX_CLIENTS 128     // bump so you can spawn more test clients and annoy the server
+#define MAX_ADDR 1000       // octets are 0..999 because we are chaotic
+
+// broadcast address: special magic value
+#define BROADCAST_A 999
+#define BROADCAST_ADDR {BROADCAST_A, BROADCAST_A, BROADCAST_A, BROADCAST_A}
+
+// simulated packet loss percentage (0..100). Tune it. 0 = no loss.
+#define PACKET_LOSS_CHANCE 0
 
 // wire opcodes: tiny and dumb by design
 #define OPCODE_DHCP_REQUEST   1  // client -> server: gimme an address (like "give me attention")
@@ -25,8 +33,12 @@
 #define OPCODE_DELIVERY_ACK   5  // client -> server: destination says full msg received; server -> source: notify
 
 // small helpers. I could write macros but no, not today.
-static bool addr_eq(unsigned short a[4], unsigned short b[4]) {
+static bool addr_eq(const unsigned short a[4], const unsigned short b[4]) {
     return a[0]==b[0] && a[1]==b[1] && a[2]==b[2] && a[3]==b[3];
+}
+static bool is_broadcast(const unsigned short a[4]) {
+    unsigned short b[4] = BROADCAST_ADDR;
+    return addr_eq(a, b);
 }
 
 typedef struct {
@@ -66,7 +78,7 @@ static void random_free_address(dhcp_server *s, unsigned short out[4]) {
     unsigned short tmp[4];
     // brute force, lazy but works for POC
     do {
-        for (int i=0;i<4;i++) tmp[i] = rand() % MAX_ADDR;
+        for (int i = 0; i < 4; i++) tmp[i] = rand() % MAX_ADDR;
     } while (is_assigned(s, tmp));
         memcpy(out, tmp, sizeof(tmp));
 }
@@ -80,6 +92,26 @@ static void print_assigned(dhcp_server *s) {
                s->assigned[i][2], s->assigned[i][3],
                inet_ntoa(s->client_sa[i].sin_addr), ntohs(s->client_sa[i].sin_port));
     }
+}
+
+// helper to send with simulated loss. returns 0 on success, -1 on failure (sendto error), 1 if simulated dropped.
+static int sendto_with_loss(int sockfd, const void *buf, size_t len, int flags,
+                            const struct sockaddr *dest_addr, socklen_t addrlen,
+                            const char *log_prefix, uint32_t msg_id, uint16_t frag_idx, uint16_t total_frags)
+{
+    if ((rand() % 100) < PACKET_LOSS_CHANCE) {
+        // simulating drop
+        if (log_prefix) {
+            printf("%s: simulated drop id=%u frag=%u/%u\n", log_prefix, msg_id, frag_idx+1, total_frags);
+        }
+        return 1;
+    }
+    ssize_t sent = sendto(sockfd, buf, len, flags, dest_addr, addrlen);
+    if (sent != (ssize_t)len) {
+        perror("sendto");
+        return -1;
+    }
+    return 0;
 }
 
 int main(void) {
@@ -104,6 +136,8 @@ int main(void) {
 
     printf("[SERVER] listening on UDP %d\n", PORT);
     printf("[SERVER] admin: set a b c d | auto | list | help | quit\n");
+    printf("[SERVER] PACKET_LOSS_CHANCE=%d%% BROADCAST=%d.%d.%d.%d\n",
+           PACKET_LOSS_CHANCE, BROADCAST_A, BROADCAST_A, BROADCAST_A, BROADCAST_A);
 
     for (;;) {
         fd_set rfds;
@@ -173,7 +207,7 @@ int main(void) {
                     out[0] = OPCODE_DHCP_ASSIGN;
                     unsigned short zero[4] = {0,0,0,0};
                     memcpy(out+1, zero, sizeof(zero));
-                    sendto(sockfd, out, sizeof(out), 0, (struct sockaddr*)&cliaddr, alen);
+                    sendto_with_loss(sockfd, out, sizeof(out), 0, (struct sockaddr*)&cliaddr, alen, "[SERVER DHCP]", 0, 0, 0);
                     continue;
                 }
 
@@ -181,7 +215,7 @@ int main(void) {
                 unsigned char out[1+sizeof(unsigned short)*4];
                 out[0] = OPCODE_DHCP_ASSIGN;
                 memcpy(out+1, assigned, sizeof(assigned));
-                sendto(sockfd, out, sizeof(out), 0, (struct sockaddr*)&cliaddr, alen);
+                sendto_with_loss(sockfd, out, sizeof(out), 0, (struct sockaddr*)&cliaddr, alen, "[SERVER DHCP]", 0, 0, 0);
             }
             else if (opcode == OPCODE_FORWARD) {
                 // parse forwarded fragment from client
@@ -197,12 +231,8 @@ int main(void) {
                 size_t payload_len = (size_t)n - (p - buf);
 
                 int dst_idx = find_index_by_addr(&server, dst_addr);
-                if (dst_idx < 0) {
-                    // destination unknown — drop it. no forwarding to the void.
-                    printf("[SERVER] forward: dst %hu.%hu.%hu.%hu unknown, drop\n",
-                           dst_addr[0], dst_addr[1], dst_addr[2], dst_addr[3]);
-                    continue;
-                }
+                unsigned short broadcast[4] = BROADCAST_ADDR;
+                bool do_broadcast = is_broadcast(dst_addr);
 
                 // construct delivery packet: [opcode][proto][msgid][total][frag_idx][src_addr][payload]
                 size_t out_len = 1 + 1 + 4 + 2 + 2 + sizeof(unsigned short)*4 + payload_len;
@@ -217,15 +247,35 @@ int main(void) {
                 memcpy(q, src_addr, sizeof(unsigned short)*4); q += sizeof(unsigned short)*4;
                 memcpy(q, p, payload_len);
 
-                ssize_t sent = sendto(sockfd, out, out_len, 0,
-                                      (struct sockaddr*)&server.client_sa[dst_idx],
-                                      sizeof(server.client_sa[dst_idx]));
-                if (sent != (ssize_t)out_len) {
-                    perror("sendto forward");
+                if (do_broadcast) {
+                    // send to everyone except the source
+                    printf("[SERVER] broadcasting frag %u/%u id=%u proto=%u\n", frag_idx+1, total_frags, msg_id, proto);
+                    for (int i=0;i<server.count;i++) {
+                        if (addr_eq(server.assigned[i], src_addr)) continue; // don't echo to sender
+                        int rc = sendto_with_loss(sockfd, out, out_len, 0,
+                                                  (struct sockaddr*)&server.client_sa[i],
+                                                  sizeof(server.client_sa[i]),
+                                                  "[SERVER BROADCAST]", msg_id, frag_idx, total_frags);
+                        if (rc == -1) {
+                            // send error logged inside helper, keep trying others
+                        }
+                    }
                 } else {
-                    printf("[SERVER] forwarded frag %u/%u id=%u proto=%u -> %hu.%hu.%hu.%hu (%zd bytes)\n",
-                           frag_idx+1, total_frags, msg_id, proto,
-                           dst_addr[0],dst_addr[1],dst_addr[2],dst_addr[3], payload_len);
+                    if (dst_idx < 0) {
+                        // destination unknown — drop it. no forwarding to the void.
+                        printf("[SERVER] forward: dst %hu.%hu.%hu.%hu unknown, drop\n",
+                               dst_addr[0], dst_addr[1], dst_addr[2], dst_addr[3]);
+                    } else {
+                        int rc = sendto_with_loss(sockfd, out, out_len, 0,
+                                                  (struct sockaddr*)&server.client_sa[dst_idx],
+                                                  sizeof(server.client_sa[dst_idx]),
+                                                  "[SERVER FORWARD]", msg_id, frag_idx, total_frags);
+                        if (rc == 0) {
+                            printf("[SERVER] forwarded frag %u/%u id=%u proto=%u -> %hu.%hu.%hu.%hu (%zd bytes)\n",
+                                   frag_idx+1, total_frags, msg_id, proto,
+                                   dst_addr[0],dst_addr[1],dst_addr[2],dst_addr[3], payload_len);
+                        }
+                    }
                 }
                 free(out);
             }
@@ -247,12 +297,14 @@ int main(void) {
                 unsigned char out[1+4];
                 out[0] = OPCODE_DELIVERY_ACK;
                 memcpy(out+1, &msg_id, 4);
-                ssize_t sent = sendto(sockfd, out, sizeof(out), 0,
-                                      (struct sockaddr*)&server.client_sa[src_idx],
-                                      sizeof(server.client_sa[src_idx]));
-                if (sent != (ssize_t)sizeof(out)) perror("sendto ack->src");
-                else printf("[SERVER] forwarded DELIVERY_ACK id=%u to source %hu.%hu.%hu.%hu\n",
-                    msg_id, src_addr[0],src_addr[1],src_addr[2],src_addr[3]);
+                int rc = sendto_with_loss(sockfd, out, sizeof(out), 0,
+                                          (struct sockaddr*)&server.client_sa[src_idx],
+                                          sizeof(server.client_sa[src_idx]),
+                                          "[SERVER ACK]", msg_id, 0, 0);
+                if (rc == 0) {
+                    printf("[SERVER] forwarded DELIVERY_ACK id=%u to source %hu.%hu.%hu.%hu\n",
+                           msg_id, src_addr[0],src_addr[1],src_addr[2],src_addr[3]);
+                }
             }
             else {
                 printf("[SERVER] unknown opcode %u from %s:%d\n", opcode, inet_ntoa(cliaddr.sin_addr), ntohs(cliaddr.sin_port));

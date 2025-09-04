@@ -1,6 +1,7 @@
 // client.c
 // persistent client, fragmentation + TCP/UDP emulation + flags: sent, sent_successfully, received
 // comments are very on-brand: irritated, sarcastic, brutally honest
+// supports broadcast and simulated packet loss
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,13 @@
 #define FRAG_PAYLOAD 480
 #define MAX_CONCURRENT_MSGS 64
 #define MAX_FRAGS_PER_MSG 65535
+
+// simulated packet loss percentage (0..100). Tune it.
+#define PACKET_LOSS_CHANCE 0
+
+// broadcast address
+#define BROADCAST_A 999
+#define BROADCAST_ADDR {BROADCAST_A, BROADCAST_A, BROADCAST_A, BROADCAST_A}
 
 // wire opcodes — same ugly protocol as server
 #define OPCODE_DHCP_REQUEST   1
@@ -90,6 +98,14 @@ static bool parse_dot_addr(const char *s, unsigned short arr[4]) {
     return false;
 }
 
+static bool addr_eq(const unsigned short a[4], const unsigned short b[4]) {
+    return a[0]==b[0] && a[1]==b[1] && a[2]==b[2] && a[3]==b[3];
+}
+static bool is_broadcast_addr(const unsigned short a[4]) {
+    unsigned short b[4] = BROADCAST_ADDR;
+    return addr_eq(a, b);
+}
+
 struct package_override *create_udp(unsigned short *src, unsigned short *dst, const char *msg, size_t payload_len, unsigned int ttl) {
     struct package_override *p = malloc(sizeof(struct package_override) + payload_len);
     if (!p) { perror("malloc"); return NULL; }
@@ -135,13 +151,20 @@ bool dhcp_request_blocking(int sockfd, struct sockaddr_in *servaddr, unsigned sh
     return true;
 }
 
-// send single fragment as a FORWARD to server
+// send single fragment as a FORWARD to server (with simulated local send-drop)
 bool send_fragment_to_server(int sockfd, struct sockaddr_in *servaddr,
                              unsigned char proto_flag, uint32_t msg_id,
                              uint16_t total_frags, uint16_t frag_idx,
                              unsigned short src[4], unsigned short dst[4],
                              const void *payload, size_t payload_len)
 {
+    // simulate local send loss (client-side)
+    if ((rand() % 100) < PACKET_LOSS_CHANCE) {
+        printf("[CLIENT] simulated local drop of frag %u/%u id=%u\n", frag_idx+1, total_frags, msg_id);
+        // pretend success so sender state moves on (we're simulating network unreliability)
+        return true;
+    }
+
     // layout: [opcode][proto][msgid(4)][total_frags(2)][frag_idx(2)][src(4 ush)][dst(4 ush)][payload]
     size_t header = 1 + 1 + 4 + 2 + 2 + sizeof(unsigned short)*8;
     size_t buf_len = header + payload_len;
@@ -169,6 +192,13 @@ bool send_delivery_ack_to_server(int sockfd, struct sockaddr_in *servaddr, uint3
     buf[0] = OPCODE_DELIVERY_ACK;
     memcpy(buf+1, &msg_id, 4);
     memcpy(buf+1+4, src_addr, sizeof(unsigned short)*4);
+
+    // simulate local loss of the ACK sometimes too (why not)
+    if ((rand() % 100) < PACKET_LOSS_CHANCE) {
+        printf("[CLIENT] simulated drop of DELIVERY_ACK for id=%u (local)\n", msg_id);
+        return true; // pretend it was "sent"
+    }
+
     ssize_t sent = sendto(sockfd, buf, sizeof(buf), 0, (struct sockaddr*)servaddr, sizeof(*servaddr));
     return sent == (ssize_t)sizeof(buf);
 }
@@ -244,6 +274,12 @@ void handle_deliver_fragment(int sockfd, struct sockaddr_in *servaddr, unsigned 
     unsigned short src_addr[4]; memcpy(src_addr, p, sizeof(unsigned short)*4); p+=sizeof(unsigned short)*4;
     size_t payload_len = (size_t)n - (p - buf);
 
+    // simulate incoming loss (packets just vanish sometimes)
+    if ((rand() % 100) < PACKET_LOSS_CHANCE) {
+        printf("[CLIENT] simulated incoming drop of frag %u/%u id=%u\n", frag_idx+1, total_frags, msg_id);
+        return;
+    }
+
     if (total_frags == 0 || frag_idx >= total_frags) return; // sanity
 
     reasm *r = find_reasm(msg_id);
@@ -311,6 +347,8 @@ int main(void) {
     printf("[CLIENT] requesting address...\n");
     if (!dhcp_request_blocking(sockfd, &servaddr, my_addr)) { fprintf(stderr,"dhcp failed\n"); close(sockfd); return 1; }
     printf("[CLIENT] assigned: %hu.%hu.%hu.%hu\n", my_addr[0],my_addr[1],my_addr[2],my_addr[3]);
+    printf("[CLIENT] PACKET_LOSS_CHANCE=%d%% BROADCAST=%d.%d.%d.%d\n",
+           PACKET_LOSS_CHANCE, BROADCAST_A, BROADCAST_A, BROADCAST_A, BROADCAST_A);
 
     printf("commands: send | show | renew | help | quit\n");
     char line[512];
@@ -362,16 +400,19 @@ int main(void) {
                 unsigned short newaddr[4];
                 if (dhcp_request_blocking(sockfd, &servaddr, newaddr)) {
                     memcpy(my_addr, newaddr, sizeof(my_addr));
-                    printf("[CLIENT] new: %hu.%hu.%hu.%hu\n", my_addr[0],my_addr[1],my_addr[2],my_addr[3]);
+                    printf("[CLIENT] new: %hu.%hu.%hu.%hu\n", my_addr[0], my_addr[1], my_addr[2], my_addr[3]);
                 } else printf("renew failed\n");
                 continue;
             }
             if (strcmp(line,"send")==0) {
                 char dstline[64], protoline[16];
                 unsigned short dst[4];
-                printf("destination (a.b.c.d or 'me'): "); readln(dstline, sizeof(dstline));
+                printf("destination (a.b.c.d or 'me' or 'broadcast'): "); readln(dstline, sizeof(dstline));
                 if (strcmp(dstline,"me")==0) memcpy(dst, my_addr, sizeof(my_addr));
-                else if (!parse_dot_addr(dstline, dst)) { printf("bad address\n"); continue; }
+                else if (strcmp(dstline,"broadcast")==0 || strcmp(dstline,"all")==0) {
+                    unsigned short b[4] = BROADCAST_ADDR;
+                    memcpy(dst, b, sizeof(b));
+                } else if (!parse_dot_addr(dstline, dst)) { printf("bad address\n"); continue; }
                 printf("protocol (tcp/udp): "); readln(protoline, sizeof(protoline));
                 bool use_tcp = (strcmp(protoline,"tcp")==0);
 
