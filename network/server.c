@@ -1,7 +1,3 @@
-// server.c
-// mini DHCP-ish server + forwarder with fragmentation and DELIVERY_ACK
-// broadcast support + simulated packet loss
-// written in the voice of robi: pissed-off comments, terse, no sugar
 
 #include <stdio.h>
 #include <stdlib.h>
