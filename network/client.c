@@ -1,6 +1,5 @@
 // client.c
 // persistent client, fragmentation + TCP/UDP emulation + flags: sent, sent_successfully, received
-// comments are very on-brand: irritated, sarcastic, brutally honest
 // supports broadcast and simulated packet loss
 
 #include <stdio.h>
